@@ -23,7 +23,13 @@ class PlayerPage extends StatefulWidget {
 }
 
 class _PlayerPageState extends State<PlayerPage> {
-  late final Player _player = Player();
+  late final Player _player = Player(
+    configuration: const PlayerConfiguration(
+      // Larger demuxer cache than the 32 MB default: network streams
+      // (especially HLS with small segments) stutter far less.
+      bufferSize: 128 * 1024 * 1024,
+    ),
+  );
   late final VideoController _controller = VideoController(_player);
   final List<StreamSubscription<Object?>> _subs = [];
   final FocusNode _focus = FocusNode();
@@ -56,6 +62,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _player.setVolume(_store.volume);
     _player.setRate(_store.rate);
     _applyHwdec();
+    _applyNetworkTuning();
     _subs.add(_player.stream.error.listen(_onError));
     _subs.add(_player.stream.duration.listen((_) => _maybeResume()));
     _subs.add(
@@ -89,6 +96,30 @@ class _PlayerPageState extends State<PlayerPage> {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
         .showSnackBar(SnackBar(content: Text('播放出错：$message')));
+  }
+
+  /// Buffering/network tuning for HLS and other network streams.
+  Future<void> _applyNetworkTuning() async {
+    const options = <String, String>{
+      'cache': 'yes',
+      'cache-secs': '180',
+      'demuxer-readahead-secs': '120',
+      'demuxer-max-back-bytes': '64MiB',
+      // Wait for a few seconds of buffer before starting/resuming
+      // instead of stuttering segment by segment.
+      'cache-pause-initial': 'yes',
+      'cache-pause-wait': '3',
+      'network-timeout': '30',
+      // Many CDNs throttle or block the default libmpv user agent.
+      'user-agent':
+          'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 '
+          '(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36',
+      'stream-lavf-o':
+          'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
+    };
+    for (final entry in options.entries) {
+      await setMpvProperty(_player, entry.key, entry.value);
+    }
   }
 
   Future<void> _applyHwdec() async {
