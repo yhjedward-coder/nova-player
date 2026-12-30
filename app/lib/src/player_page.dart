@@ -47,6 +47,8 @@ class _PlayerPageState extends State<PlayerPage> {
   Timer? _hideTimer;
   Timer? _saveTimer;
   DateTime _lastErrorAt = DateTime.fromMillisecondsSinceEpoch(0);
+  int _networkRetries = 0;
+  DateTime _lastRetryAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   NovaStore get _store => widget.store;
   String? get _currentUri {
@@ -64,7 +66,9 @@ class _PlayerPageState extends State<PlayerPage> {
     _applyHwdec();
     _applyNetworkTuning();
     _subs.add(_player.stream.error.listen(_onError));
-    _subs.add(_player.stream.duration.listen((_) => _maybeResume()));
+    _subs.add(_player.stream.duration.listen((_) {
+      _maybeResume();
+    }));
     _subs.add(
       _player.stream.playlist.listen((_) {
         if (mounted) setState(() {});
@@ -90,7 +94,40 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   void _onError(String message) {
+    // Network streams (HLS etc.) often drop mid-playback with errors like
+    // "tcp: ffurl_read returned ...". Recover by reopening the same URI
+    // at the saved position instead of leaving the user on a dead player.
+    final uri = _currentUri;
+    final isNetwork = uri != null && uri.contains('://');
     final now = DateTime.now();
+    if (now.difference(_lastRetryAt) > const Duration(minutes: 5)) {
+      _networkRetries = 0;
+    }
+    if (isNetwork &&
+        _networkRetries < 5 &&
+        now.difference(_lastRetryAt) > const Duration(seconds: 5)) {
+      _networkRetries++;
+      _lastRetryAt = now;
+      _saveProgress();
+      _resumeApplied.remove(uri);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('网络中断，正在重连（第 $_networkRetries 次）…')),
+        );
+      }
+      final playlist = _player.state.playlist;
+      final uris = playlist.medias.map((m) => m.uri).toList();
+      final index = playlist.index.clamp(0, uris.length - 1);
+      Future.delayed(const Duration(seconds: 2), () async {
+        if (!mounted) return;
+        try {
+          await _player.open(Playlist(uris.map(Media.new).toList(), index: index));
+        } catch (_) {
+          // Next error event will retry again or surface to the user.
+        }
+      });
+      return;
+    }
     if (now.difference(_lastErrorAt) < const Duration(seconds: 3)) return;
     _lastErrorAt = now;
     if (!mounted) return;
