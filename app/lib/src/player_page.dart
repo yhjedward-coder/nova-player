@@ -131,14 +131,23 @@ class _PlayerPageState extends State<PlayerPage> {
     for (final uri in uris) {
       _resumeApplied.remove(uri);
     }
-    if (append && _player.state.playlist.medias.isNotEmpty) {
-      for (final uri in uris) {
-        await _player.add(Media(uri));
+    try {
+      if (append && _player.state.playlist.medias.isNotEmpty) {
+        for (final uri in uris) {
+          await _player.add(Media(uri));
+        }
+        if (mounted) setState(() {});
+        return;
       }
-      if (mounted) setState(() {});
+      await _player.open(Playlist(uris.map(Media.new).toList()));
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('打开失败：$e')));
+      }
       return;
     }
-    await _player.open(Playlist(uris.map(Media.new).toList()));
     _pokeControls();
   }
 
