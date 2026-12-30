@@ -202,7 +202,9 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/')
+    # Publish whatever platforms succeeded; a single platform runner
+    # outage (e.g. macOS capacity) must not block the whole release.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') }}
     needs: [android, windows, linux, macos, ios, web]
     runs-on: ubuntu-latest
     steps:
