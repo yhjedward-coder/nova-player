@@ -11,6 +11,7 @@ import 'fullscreen.dart' as fs;
 import 'models.dart';
 import 'mpv.dart';
 import 'scan_folder.dart';
+import 'subtitle_autoload.dart';
 import 'store.dart';
 
 class PlayerPage extends StatefulWidget {
@@ -42,7 +43,13 @@ class _PlayerPageState extends State<PlayerPage> {
   int _rotate = 0;
   double? _abA;
   double? _abB;
-  double _subDelay = 0;
+  late double _subDelay = _store.subDelay;
+  late double _audioDelay = _store.audioDelay;
+  late double _subFontSize = _store.subFontSize;
+  late int _subColor = _store.subColor;
+  late double _subOutline = _store.subOutline;
+  late double _subBottom = _store.subBottom;
+  final Set<String> _subtitleAutoTried = {};
   final Set<String> _resumeApplied = {};
   Timer? _hideTimer;
   Timer? _saveTimer;
@@ -65,14 +72,19 @@ class _PlayerPageState extends State<PlayerPage> {
     _player.setRate(_store.rate);
     _applyHwdec();
     _applyNetworkTuning();
+    _applyDelays();
+    _applySubtitleStyleMpv();
     _subs.add(_player.stream.error.listen(_onError));
-    _subs.add(_player.stream.duration.listen((_) {
-      _maybeResume();
-    }));
+    _subs.add(
+      _player.stream.duration.listen((_) {
+        _maybeResume();
+      }),
+    );
     _subs.add(
       _player.stream.playlist.listen((_) {
         if (mounted) setState(() {});
         _maybeResume();
+        _maybeAutoLoadSubtitle();
       }),
     );
     _saveTimer = Timer.periodic(const Duration(seconds: 5), (_) {
@@ -121,7 +133,9 @@ class _PlayerPageState extends State<PlayerPage> {
       Future.delayed(const Duration(seconds: 2), () async {
         if (!mounted) return;
         try {
-          await _player.open(Playlist(uris.map(Media.new).toList(), index: index));
+          await _player.open(
+            Playlist(uris.map(Media.new).toList(), index: index),
+          );
         } catch (_) {
           // Next error event will retry again or surface to the user.
         }
@@ -151,8 +165,7 @@ class _PlayerPageState extends State<PlayerPage> {
       'user-agent':
           'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 '
           '(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36',
-      'stream-lavf-o':
-          'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
+      'stream-lavf-o': 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
     };
     for (final entry in options.entries) {
       await setMpvProperty(_player, entry.key, entry.value);
@@ -161,6 +174,84 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<void> _applyHwdec() async {
     await setMpvProperty(_player, 'hwdec', _store.hwdec ? 'auto-safe' : 'no');
+  }
+
+  Future<void> _applyDelays() async {
+    await setMpvProperty(_player, 'sub-delay', _subDelay.toString());
+    await setMpvProperty(_player, 'audio-delay', _audioDelay.toString());
+  }
+
+  /// Subtitles are rendered by the Flutter layer (see
+  /// [_subtitleViewConfiguration]); mirror the style into libmpv too so
+  /// any mpv-rendered path matches.
+  Future<void> _applySubtitleStyleMpv() async {
+    final hex =
+        '#${(_subColor & 0xFFFFFF).toRadixString(16).padLeft(6, '0').toUpperCase()}';
+    await setMpvProperty(
+      _player,
+      'sub-font-size',
+      (_subFontSize * 1.7).round().toString(),
+    );
+    await setMpvProperty(_player, 'sub-color', hex);
+    await setMpvProperty(_player, 'sub-border-size', _subOutline.toString());
+    await setMpvProperty(_player, 'sub-border-color', '#000000');
+  }
+
+  SubtitleViewConfiguration get _subtitleViewConfiguration {
+    final o = _subOutline;
+    return SubtitleViewConfiguration(
+      style: TextStyle(
+        height: 1.4,
+        fontSize: _subFontSize,
+        color: Color(_subColor),
+        backgroundColor: const Color(0x66000000),
+        shadows: o <= 0
+            ? const []
+            : [
+                for (final (dx, dy) in [
+                  (-o, 0.0),
+                  (o, 0.0),
+                  (0.0, -o),
+                  (0.0, o),
+                  (-o, -o),
+                  (o, -o),
+                  (-o, o),
+                  (o, o),
+                ])
+                  Shadow(offset: Offset(dx, dy), color: Colors.black),
+              ],
+      ),
+      padding: EdgeInsets.fromLTRB(16, 0, 16, _subBottom),
+    );
+  }
+
+  /// Same-name external subtitle auto-load for local video files
+  /// (movie.mkv -> movie.srt / movie.zh.ass in the same folder).
+  /// Tried once per URI per session so it never overrides a subtitle
+  /// choice the user made afterwards.
+  Future<void> _maybeAutoLoadSubtitle() async {
+    final uri = _currentUri;
+    if (uri == null || isNetworkUri(uri) || !isVideoUri(uri)) return;
+    if (!_subtitleAutoTried.add(uri)) return;
+    var path = uri;
+    if (path.startsWith('file://')) {
+      try {
+        path = Uri.parse(path).toFilePath();
+      } catch (_) {
+        return;
+      }
+    }
+    final subtitle = await findSameNameSubtitle(path);
+    if (subtitle == null || !mounted) return;
+    // Let the media finish opening before swapping the subtitle track.
+    await Future<void>.delayed(const Duration(milliseconds: 800));
+    if (!mounted || _currentUri != uri) return;
+    try {
+      await _player.setSubtitleTrack(SubtitleTrack.uri(subtitle));
+      _toast('已自动加载同名字幕：${titleOfUri(subtitle)}');
+    } catch (_) {
+      // Embedded subtitles remain available; auto-load is best-effort.
+    }
   }
 
   void _saveProgress() {
@@ -210,9 +301,8 @@ class _PlayerPageState extends State<PlayerPage> {
       await _player.open(Playlist(uris.map(Media.new).toList()));
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('打开失败：$e')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('打开失败：$e')));
       }
       return;
     }
@@ -304,7 +394,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _setRate(double rate) async {
-    final clamped = rate.clamp(0.1, 6.0);
+    final clamped = clampRate(rate);
     await _player.setRate(clamped);
     await _store.setRate(clamped);
   }
@@ -460,7 +550,12 @@ class _PlayerPageState extends State<PlayerPage> {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          Video(controller: _controller, fit: _fit, controls: NoVideoControls),
+          Video(
+            controller: _controller,
+            fit: _fit,
+            controls: NoVideoControls,
+            subtitleViewConfiguration: _subtitleViewConfiguration,
+          ),
           // Tap toggles controls; double-tap sides seek.
           Row(
             children: [
@@ -750,6 +845,8 @@ class _PlayerPageState extends State<PlayerPage> {
               3.0,
               4.0,
               6.0,
+              8.0,
+              10.0,
             ])
               PopupMenuItem(value: r, child: Text('${r}x')),
           ],
@@ -882,80 +979,191 @@ class _PlayerPageState extends State<PlayerPage> {
       isScrollControlled: true,
       builder: (context) => StatefulBuilder(
         builder: (context, setSheetState) => SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('播放设置', style: Theme.of(context).textTheme.titleLarge),
-                const SizedBox(height: 12),
-                _settingSlider(
-                  label: '倍速 ${rate.toStringAsFixed(2)}x',
-                  value: rate,
-                  min: 0.1,
-                  max: 6,
-                  onChanged: (v) {
-                    setSheetState(() => rate = v);
-                    _setRate(v);
-                  },
-                ),
-                _settingSlider(
-                  label: '字幕延迟 ${_subDelay.toStringAsFixed(1)} 秒',
-                  value: _subDelay,
-                  min: -5,
-                  max: 5,
-                  onChanged: (v) {
-                    setSheetState(() => _subDelay = v);
-                    setMpvProperty(_player, 'sub-delay', v.toString());
-                  },
-                ),
-                _settingSlider(
-                  label: '亮度',
-                  value: brightness,
-                  min: -50,
-                  max: 50,
-                  onChanged: (v) {
-                    setSheetState(() => brightness = v);
-                    setMpvProperty(_player, 'brightness', v.round().toString());
-                  },
-                ),
-                _settingSlider(
-                  label: '对比度',
-                  value: contrast,
-                  min: -50,
-                  max: 50,
-                  onChanged: (v) {
-                    setSheetState(() => contrast = v);
-                    setMpvProperty(_player, 'contrast', v.round().toString());
-                  },
-                ),
-                _settingSlider(
-                  label: '饱和度',
-                  value: saturation,
-                  min: -50,
-                  max: 50,
-                  onChanged: (v) {
-                    setSheetState(() => saturation = v);
-                    setMpvProperty(_player, 'saturation', v.round().toString());
-                  },
-                ),
-                SwitchListTile(
-                  title: const Text('硬件解码'),
-                  subtitle: const Text('关闭后使用软件解码，重启播放生效'),
-                  value: _store.hwdec,
-                  onChanged: (v) async {
-                    await _store.setHwdec(v);
-                    await _applyHwdec();
-                    setSheetState(() {});
-                  },
-                ),
-                const ListTile(
-                  leading: Icon(Icons.info_outline),
-                  title: Text('新星播放器 Nova Player v0.1.0'),
-                  subtitle: Text('全部功能免费，无 VIP、无广告。播放核心 libmpv。'),
-                ),
-              ],
+          child: SingleChildScrollView(
+            child: Padding(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('播放设置', style: Theme.of(context).textTheme.titleLarge),
+                  const SizedBox(height: 12),
+                  _settingSlider(
+                    label: '倍速 ${rate.toStringAsFixed(2)}x',
+                    value: rate,
+                    min: kMinRate,
+                    max: kMaxRate,
+                    onChanged: (v) {
+                      setSheetState(() => rate = v);
+                      _setRate(v);
+                    },
+                  ),
+                  _settingSlider(
+                    label: '字幕延迟 ${_subDelay.toStringAsFixed(1)} 秒',
+                    value: _subDelay,
+                    min: -5,
+                    max: 5,
+                    onChanged: (v) {
+                      setSheetState(() => _subDelay = v);
+                      _store.setSubDelay(v);
+                      setMpvProperty(_player, 'sub-delay', v.toString());
+                    },
+                  ),
+                  _settingSlider(
+                    label: '音频延迟 ${_audioDelay.toStringAsFixed(1)} 秒',
+                    value: _audioDelay,
+                    min: -5,
+                    max: 5,
+                    onChanged: (v) {
+                      setSheetState(() => _audioDelay = v);
+                      _store.setAudioDelay(v);
+                      setMpvProperty(_player, 'audio-delay', v.toString());
+                    },
+                  ),
+                  const Divider(),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      '字幕样式',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                  ),
+                  _settingSlider(
+                    label: '字幕字号 ${_subFontSize.round()}',
+                    value: _subFontSize,
+                    min: kSubFontSizeMin,
+                    max: kSubFontSizeMax,
+                    onChanged: (v) {
+                      setSheetState(() => _subFontSize = v);
+                      setState(() {});
+                      _store.setSubFontSize(v);
+                      _applySubtitleStyleMpv();
+                    },
+                  ),
+                  _settingSlider(
+                    label: '字幕描边 ${_subOutline.toStringAsFixed(1)}',
+                    value: _subOutline,
+                    min: 0,
+                    max: kSubOutlineMax,
+                    onChanged: (v) {
+                      setSheetState(() => _subOutline = v);
+                      setState(() {});
+                      _store.setSubOutline(v);
+                      _applySubtitleStyleMpv();
+                    },
+                  ),
+                  _settingSlider(
+                    label: '字幕距底部 ${_subBottom.round()}',
+                    value: _subBottom,
+                    min: 0,
+                    max: kSubBottomMax,
+                    onChanged: (v) {
+                      setSheetState(() => _subBottom = v);
+                      setState(() {});
+                      _store.setSubBottom(v);
+                    },
+                  ),
+                  Row(
+                    children: [
+                      const SizedBox(width: 150, child: Text('字幕颜色')),
+                      for (final (name, argb) in kSubtitleColors)
+                        Padding(
+                          padding: const EdgeInsets.only(right: 8),
+                          child: ChoiceChip(
+                            label: Text(name),
+                            selected: _subColor == argb,
+                            onSelected: (_) {
+                              setSheetState(() => _subColor = argb);
+                              setState(() {});
+                              _store.setSubColor(argb);
+                              _applySubtitleStyleMpv();
+                            },
+                          ),
+                        ),
+                    ],
+                  ),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      icon: const Icon(Icons.restart_alt),
+                      label: const Text('恢复字幕样式与延迟默认'),
+                      onPressed: () {
+                        setSheetState(() {
+                          _subDelay = 0;
+                          _audioDelay = 0;
+                          _subFontSize = kSubFontSizeDefault;
+                          _subColor = kSubColorDefault;
+                          _subOutline = kSubOutlineDefault;
+                          _subBottom = kSubBottomDefault;
+                        });
+                        setState(() {});
+                        _store.setSubDelay(0);
+                        _store.setAudioDelay(0);
+                        _store.setSubFontSize(kSubFontSizeDefault);
+                        _store.setSubColor(kSubColorDefault);
+                        _store.setSubOutline(kSubOutlineDefault);
+                        _store.setSubBottom(kSubBottomDefault);
+                        _applyDelays();
+                        _applySubtitleStyleMpv();
+                      },
+                    ),
+                  ),
+                  const Divider(),
+                  _settingSlider(
+                    label: '亮度',
+                    value: brightness,
+                    min: -50,
+                    max: 50,
+                    onChanged: (v) {
+                      setSheetState(() => brightness = v);
+                      setMpvProperty(
+                        _player,
+                        'brightness',
+                        v.round().toString(),
+                      );
+                    },
+                  ),
+                  _settingSlider(
+                    label: '对比度',
+                    value: contrast,
+                    min: -50,
+                    max: 50,
+                    onChanged: (v) {
+                      setSheetState(() => contrast = v);
+                      setMpvProperty(_player, 'contrast', v.round().toString());
+                    },
+                  ),
+                  _settingSlider(
+                    label: '饱和度',
+                    value: saturation,
+                    min: -50,
+                    max: 50,
+                    onChanged: (v) {
+                      setSheetState(() => saturation = v);
+                      setMpvProperty(
+                        _player,
+                        'saturation',
+                        v.round().toString(),
+                      );
+                    },
+                  ),
+                  SwitchListTile(
+                    title: const Text('硬件解码'),
+                    subtitle: const Text('关闭后使用软件解码，重启播放生效'),
+                    value: _store.hwdec,
+                    onChanged: (v) async {
+                      await _store.setHwdec(v);
+                      await _applyHwdec();
+                      setSheetState(() {});
+                    },
+                  ),
+                  const ListTile(
+                    leading: Icon(Icons.info_outline),
+                    title: Text('新星播放器 Nova Player v0.2.0'),
+                    subtitle: Text('全部功能免费，无 VIP、无广告。播放核心 libmpv。'),
+                  ),
+                ],
+              ),
             ),
           ),
         ),

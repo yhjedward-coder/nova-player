@@ -35,6 +35,61 @@ void main() {
     });
   });
 
+  group('rate bounds', () {
+    test('clamp to 0.1..10', () {
+      expect(clampRate(12), 10);
+      expect(clampRate(0.01), 0.1);
+      expect(clampRate(1.5), 1.5);
+    });
+  });
+
+  group('pickSameNameSubtitle', () {
+    test('exact stem wins', () {
+      expect(
+        pickSameNameSubtitle('/v/movie.mkv', [
+          '/v/movie.zh.srt',
+          '/v/movie.srt',
+        ]),
+        '/v/movie.srt',
+      );
+    });
+    test('chinese suffix beats english, ass beats srt', () {
+      expect(
+        pickSameNameSubtitle('/v/movie.mkv', [
+          '/v/movie.en.srt',
+          '/v/movie.zh.srt',
+        ]),
+        '/v/movie.zh.srt',
+      );
+      expect(
+        pickSameNameSubtitle('/v/movie.mkv', [
+          '/v/movie.zh.srt',
+          '/v/movie.zh.ass',
+        ]),
+        '/v/movie.zh.ass',
+      );
+    });
+    test('underscore/dash suffix and case-insensitive stem', () {
+      expect(
+        pickSameNameSubtitle(r'D:\Movies\Movie.MKV', [
+          r'D:\Movies\movie_chs.srt',
+        ]),
+        r'D:\Movies\movie_chs.srt',
+      );
+      expect(
+        pickSameNameSubtitle('/v/movie.mkv', ['/v/movie-中文.srt']),
+        '/v/movie-中文.srt',
+      );
+    });
+    test('no match returns null', () {
+      expect(
+        pickSameNameSubtitle('/v/movie.mkv', ['/v/other.srt', '/v/movie.txt']),
+        isNull,
+      );
+      expect(pickSameNameSubtitle('/v/movie.mkv', const []), isNull);
+    });
+  });
+
   group('HistoryEntry', () {
     test('finished detection and json roundtrip', () {
       const entry = HistoryEntry(

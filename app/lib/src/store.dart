@@ -15,6 +15,12 @@ class NovaStore {
   static const _kVolume = 'volume';
   static const _kRate = 'rate';
   static const _kHwdec = 'hwdec';
+  static const _kSubDelay = 'sub_delay';
+  static const _kAudioDelay = 'audio_delay';
+  static const _kSubFontSize = 'sub_font_size';
+  static const _kSubColor = 'sub_color';
+  static const _kSubOutline = 'sub_outline';
+  static const _kSubBottom = 'sub_bottom';
   static const int _maxHistory = 200;
 
   static Future<NovaStore> load() async =>
@@ -82,10 +88,42 @@ class NovaStore {
   double get volume => _prefs.getDouble(_kVolume) ?? 80;
   Future<void> setVolume(double v) => _prefs.setDouble(_kVolume, v);
 
-  double get rate => _prefs.getDouble(_kRate) ?? 1;
+  double get rate => clampRate(_prefs.getDouble(_kRate) ?? 1);
   Future<void> setRate(double v) => _prefs.setDouble(_kRate, v);
 
   /// Hardware decoding on/off (applied to libmpv `hwdec`).
   bool get hwdec => _prefs.getBool(_kHwdec) ?? true;
   Future<void> setHwdec(bool v) => _prefs.setBool(_kHwdec, v);
+
+  /// Subtitle / audio sync offsets in seconds (-5..5), persisted so a
+  /// per-device correction survives restarts.
+  double get subDelay =>
+      (_prefs.getDouble(_kSubDelay) ?? 0).clamp(-5, 5).toDouble();
+  Future<void> setSubDelay(double v) => _prefs.setDouble(_kSubDelay, v);
+
+  double get audioDelay =>
+      (_prefs.getDouble(_kAudioDelay) ?? 0).clamp(-5, 5).toDouble();
+  Future<void> setAudioDelay(double v) => _prefs.setDouble(_kAudioDelay, v);
+
+  /// Subtitle appearance: font size, ARGB colour, outline width and
+  /// distance from the bottom edge (logical pixels).
+  double get subFontSize =>
+      (_prefs.getDouble(_kSubFontSize) ?? kSubFontSizeDefault)
+          .clamp(kSubFontSizeMin, kSubFontSizeMax)
+          .toDouble();
+  Future<void> setSubFontSize(double v) => _prefs.setDouble(_kSubFontSize, v);
+
+  int get subColor => _prefs.getInt(_kSubColor) ?? kSubColorDefault;
+  Future<void> setSubColor(int v) => _prefs.setInt(_kSubColor, v);
+
+  double get subOutline =>
+      (_prefs.getDouble(_kSubOutline) ?? kSubOutlineDefault)
+          .clamp(0, kSubOutlineMax)
+          .toDouble();
+  Future<void> setSubOutline(double v) => _prefs.setDouble(_kSubOutline, v);
+
+  double get subBottom => (_prefs.getDouble(_kSubBottom) ?? kSubBottomDefault)
+      .clamp(0, kSubBottomMax)
+      .toDouble();
+  Future<void> setSubBottom(double v) => _prefs.setDouble(_kSubBottom, v);
 }
